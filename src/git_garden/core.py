@@ -26,13 +26,19 @@ _CONFLICT_CODES = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
 _AHEAD_RE = re.compile(r"ahead (\d+)")
 _BEHIND_RE = re.compile(r"behind (\d+)")
 
-_GIT_ENV = {
-    **os.environ,
-    "GIT_OPTIONAL_LOCKS": "0",
-    "GIT_TERMINAL_PROMPT": "0",
-    # Porcelain output is locale-stable, but error text is not; pin it.
-    "LC_ALL": "C",
-}
+# Inherited GIT_* variables (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE,
+# GIT_CONFIG_COUNT/KEY/VALUE, ...) would make every "-C repo" call inspect
+# some other repository, or inject config. Strip them all; git then finds
+# each repo from its path alone, exactly as a plain `git -C` in a shell.
+def _git_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update({
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+        # Porcelain output is locale-stable, but error text is not; pin it.
+        "LC_ALL": "C",
+    })
+    return env
 
 
 @dataclass
@@ -50,6 +56,10 @@ class RepoStatus:
     has_upstream: bool = False
     upstream_gone: bool = False    # upstream branch was deleted on the remote
     stash_count: int = 0
+    # Interrupted multi-step operation: "merge", "rebase", "cherry-pick",
+    # "revert" or "bisect". A conflicted rebase otherwise looks like a
+    # plain detached HEAD, which hides the thing needing attention.
+    operation: str | None = None
     last_commit_unix: int | None = None
     last_commit_subject: str | None = None
     error: str | None = None
@@ -81,6 +91,7 @@ class RepoStatus:
             or self.upstream_gone
             or self.no_upstream
             or self.stash_count
+            or self.operation
         )
 
     @property
@@ -88,6 +99,8 @@ class RepoStatus:
         out: list[str] = []
         if self.error:
             out.append(f"error: {self.error}")
+        if self.operation:
+            out.append(f"{self.operation} in progress")
         if self.detached:
             out.append("detached HEAD")
         if self.conflicted_files:
@@ -117,56 +130,99 @@ class RepoStatus:
         return d
 
 
+_HEAD_RE = re.compile(r"^(ref: refs/\S+|[0-9a-f]{40,64})$")
+
+
 def _is_bare_repo(path: Path) -> bool:
-    return (
-        (path / "HEAD").is_file()
-        and (path / "objects").is_dir()
-        and (path / "refs").is_dir()
-    )
+    """Bare layout, with a HEAD that actually looks like a git HEAD.
+
+    The HEAD-content check stops an ordinary project that merely happens
+    to contain HEAD/objects/refs entries being misread as a bare repo.
+    """
+    if not ((path / "objects").is_dir() and (path / "refs").is_dir()):
+        return False
+    try:
+        head = (path / "HEAD").read_text(errors="replace").strip()
+    except OSError:
+        return False
+    return bool(_HEAD_RE.match(head))
 
 
-def find_repos(roots: list[Path], max_depth: int = 4) -> list[Path]:
+def find_repos(roots: list[Path], max_depth: int = 4, *,
+               nested: bool = False,
+               errors: list[str] | None = None) -> list[Path]:
     """Find working trees (and bare repos) under roots.
 
     A repo is a directory containing ``.git`` (directory, or file for
-    worktrees/submodules), or a bare repo layout (HEAD + objects + refs).
-    Symlinked directories are not followed, repo interiors are not
-    descended into (submodules excluded), and overlapping roots are
-    de-duplicated. ``max_depth=0`` checks only the roots themselves.
+    worktrees/submodules), or a bare repo layout (valid HEAD + objects +
+    refs). Repo interiors are not descended into (submodules and nested
+    repos excluded) unless ``nested=True``. Symlinked directories are not
+    descended into, but a symlink that points straight at a repo counts.
+    Overlapping roots are de-duplicated. ``max_depth=0`` checks only the
+    roots themselves; a repo directly inside a root is depth 1.
+    Unreadable directories are appended to ``errors`` when given, instead
+    of being silently skipped.
     """
     found: list[Path] = []
     seen: set[Path] = set()
+
+    def add(candidate: Path) -> None:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            resolved = candidate
+        if resolved not in seen:
+            seen.add(resolved)
+            found.append(candidate)
+
+    def is_repo(path: Path) -> bool:
+        return (path / ".git").exists() or _is_bare_repo(path)
+
     for root in roots:
         root = root.expanduser()
         if not root.is_dir():
             continue
-        candidates: list[Path] = []
-        if (root / ".git").exists() or _is_bare_repo(root):
-            candidates = [root]
-        elif max_depth > 0:
-            for dirpath, dirnames, _ in os.walk(root):  # followlinks=False
-                here = Path(dirpath)
-                depth = len(here.relative_to(root).parts)
-                if (here / ".git").exists() or _is_bare_repo(here):
-                    candidates.append(here)
+        if is_repo(root):
+            add(root)
+            if not nested or max_depth == 0:
+                continue
+        elif max_depth == 0:
+            continue
+        for dirpath, dirnames, _ in os.walk(
+                root, onerror=lambda e: errors is not None and errors.append(
+                    f"cannot read {e.filename}: {e.strerror or e}")):
+            here = Path(dirpath)
+            depth = len(here.relative_to(root).parts)
+            if depth > 0 and is_repo(here):
+                add(here)
+                if not nested:
                     dirnames[:] = []  # don't descend into a repo
                     continue
-                if depth >= max_depth:
-                    dirnames[:] = []
+            if depth >= max_depth:
+                dirnames[:] = []
+                continue
+            keep = []
+            for d in dirnames:
+                if d in SKIP_DIRS:
                     continue
-                dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
-        for c in candidates:
-            resolved = c.resolve()
-            if resolved not in seen:
-                seen.add(resolved)
-                found.append(c)
+                child = here / d
+                if child.is_symlink():
+                    # Never descend through a symlink (loops, surprises),
+                    # but a link straight to a repo is a repo the user
+                    # deliberately placed here.
+                    if depth + 1 <= max_depth and child.is_dir() and is_repo(child):
+                        add(child)
+                    continue
+                keep.append(d)
+            dirnames[:] = keep
     return sorted(found, key=lambda p: str(p).casefold())
 
 
 def _git(repo: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["git", "--no-optional-locks", "-C", str(repo), *args],
-        capture_output=True, text=True, timeout=timeout, env=_GIT_ENV,
+        capture_output=True, text=True, encoding="utf-8",
+        errors="replace", timeout=timeout, env=_git_env(),
     )
 
 
@@ -229,12 +285,16 @@ def inspect_repo(repo: Path, *, flag_no_upstream: bool = True) -> RepoStatus:
             status.detached = status.branch is None
             status.has_upstream = True  # bare repos are the upstream
         else:
-            proc = _git(repo, "status", "--porcelain=v1", "-b")
+            # Explicit untracked mode: a user config of
+            # status.showUntrackedFiles=no must not hide untracked files.
+            proc = _git(repo, "status", "--porcelain=v1", "-b",
+                        "--untracked-files=normal")
             if proc.returncode != 0:
                 status.error = _first_line(proc.stderr) or "git status failed"
                 return status
             parse_status_porcelain(proc.stdout, status)
 
+            status.operation = _operation_in_progress(repo)
             status.stash_count = _stash_count(repo)
 
         log_args = ("log", "-1", "--all", "--format=%ct%x00%s") if status.bare else ("log", "-1", "--format=%ct%x00%s")
@@ -250,41 +310,88 @@ def inspect_repo(repo: Path, *, flag_no_upstream: bool = True) -> RepoStatus:
         status.error = "git timed out (30s)"
     except FileNotFoundError:
         status.error = "git not found on PATH"
-    except OSError as exc:
+    except (OSError, ValueError) as exc:  # incl. decode errors on odd paths
         status.error = str(exc)[:120]
     return status
 
 
-def _stash_count(repo: Path) -> int:
-    """Count stash entries from the reflog file; avoids a git call.
-
-    Handles worktrees, where .git is a file pointing at the real git dir,
-    whose `commondir` holds the shared refs.
-    """
+def _git_dir(repo: Path) -> Path:
+    """Per-worktree git dir, resolving the .git file of linked worktrees."""
     git_dir = repo / ".git"
     if git_dir.is_file():
         try:
             text = git_dir.read_text(errors="replace").strip()
         except OSError:
-            return 0
+            return git_dir
         if not text.startswith("gitdir:"):
-            return 0
-        git_dir = Path(text.removeprefix("gitdir:").strip())
-        if not git_dir.is_absolute():
-            git_dir = (repo / git_dir).resolve()
-        commondir = git_dir / "commondir"
-        if commondir.is_file():
-            try:
-                common = Path(commondir.read_text(errors="replace").strip())
-            except OSError:
-                common = Path(".")
-            git_dir = common if common.is_absolute() else (git_dir / common).resolve()
+            return git_dir
+        target = Path(text.removeprefix("gitdir:").strip())
+        git_dir = target if target.is_absolute() else (repo / target).resolve()
+    return git_dir
+
+
+def _common_git_dir(repo: Path) -> Path:
+    """Shared git dir (refs/stash live here, not in a worktree's own dir)."""
+    git_dir = _git_dir(repo)
+    commondir = git_dir / "commondir"
+    if commondir.is_file():
+        try:
+            common = Path(commondir.read_text(errors="replace").strip())
+        except OSError:
+            common = Path(".")
+        git_dir = common if common.is_absolute() else (git_dir / common).resolve()
+    return git_dir
+
+
+# Marker files git leaves in the per-worktree git dir mid-operation.
+_OPERATIONS = (
+    ("rebase", ("rebase-merge", "rebase-apply")),
+    ("merge", ("MERGE_HEAD",)),
+    ("cherry-pick", ("CHERRY_PICK_HEAD",)),
+    ("revert", ("REVERT_HEAD",)),
+    ("bisect", ("BISECT_LOG",)),
+)
+
+
+def _operation_in_progress(repo: Path) -> str | None:
+    git_dir = _git_dir(repo)
+    for name, markers in _OPERATIONS:
+        if any((git_dir / marker).exists() for marker in markers):
+            return name
+    return None
+
+
+def _stash_count(repo: Path) -> int:
+    """Count stash entries, reflog file first (avoids a git call).
+
+    If reflogs are disabled/expired the file can be missing while
+    refs/stash still exists; then fall back to `git stash list`.
+    """
+    git_dir = _common_git_dir(repo)
     reflog = git_dir / "logs" / "refs" / "stash"
     try:
-        return sum(1 for l in reflog.read_text(errors="replace").splitlines()
-                   if l.strip())
+        count = sum(1 for l in reflog.read_text(errors="replace").splitlines()
+                    if l.strip())
+        if count:
+            return count
     except OSError:
+        pass
+    ref_exists = (git_dir / "refs" / "stash").is_file()
+    if not ref_exists:
+        try:
+            ref_exists = "refs/stash" in (
+                git_dir / "packed-refs").read_text(errors="replace")
+        except OSError:
+            ref_exists = False
+    if not ref_exists:
         return 0
+    try:
+        proc = _git(repo, "stash", "list")
+    except (OSError, subprocess.TimeoutExpired):
+        return 1  # ref exists, so at least one stash
+    if proc.returncode != 0:
+        return 1
+    return max(1, len([l for l in proc.stdout.splitlines() if l.strip()]))
 
 
 def _first_line(text: str | None) -> str:
@@ -292,20 +399,37 @@ def _first_line(text: str | None) -> str:
     return lines[0][:120] if lines else ""
 
 
+MAX_JOBS = 64
+
+
 def scan(roots: list[Path], max_depth: int = 4, *,
-         jobs: int = 8, flag_no_upstream: bool = True) -> list[RepoStatus]:
-    """Inspect every repo under roots, in parallel, order preserved."""
-    repos = find_repos(roots, max_depth=max_depth)
+         jobs: int = 8, flag_no_upstream: bool = True,
+         nested: bool = False,
+         errors: list[str] | None = None) -> list[RepoStatus]:
+    """Inspect every repo under roots, in parallel, order preserved.
+
+    One broken repo never sinks the scan: unexpected inspection errors
+    become that repo's ``error`` row. ``jobs`` is capped at MAX_JOBS so a
+    typo cannot spawn thousands of threads/processes.
+    """
+    repos = find_repos(roots, max_depth=max_depth, nested=nested,
+                       errors=errors)
     if not repos:
         return []
-    workers = max(1, min(jobs, len(repos)))
+
+    def safe(path: Path) -> RepoStatus:
+        try:
+            return inspect_repo(path, flag_no_upstream=flag_no_upstream)
+        except Exception as exc:  # last-resort isolation per repo
+            return RepoStatus(path=str(path), name=path.name,
+                              error=f"{type(exc).__name__}: {exc}"[:120],
+                              flag_no_upstream=flag_no_upstream)
+
+    workers = max(1, min(jobs, MAX_JOBS, len(repos)))
     if workers == 1:
-        return [inspect_repo(p, flag_no_upstream=flag_no_upstream)
-                for p in repos]
+        return [safe(p) for p in repos]
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        return list(pool.map(
-            lambda p: inspect_repo(p, flag_no_upstream=flag_no_upstream),
-            repos))
+        return list(pool.map(safe, repos))
 
 
 def human_age(unix_ts: int | None, now: int | None = None) -> str:
