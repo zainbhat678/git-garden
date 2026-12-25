@@ -1,2 +1,4 @@
 include README.md LICENSE CHANGELOG.md CONTRIBUTING.md
+recursive-include docs *.md *.json
 recursive-include tests test_*.py
+include benchmarks/bench_scan.py scripts/verify_dist.py
