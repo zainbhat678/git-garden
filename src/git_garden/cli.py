@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .core import RepoStatus, human_age, scan
+from .core import MAX_JOBS, RepoStatus, human_age, scan
 
 _GREEN, _YELLOW, _BOLD, _DIM, _RESET = "\033[32m", "\033[33m", "\033[1m", "\033[2m", "\033[0m"
 
@@ -30,11 +30,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="row order (default: attention first)")
     p.add_argument("--paths", action="store_true",
                    help="show full paths instead of repo names")
+    p.add_argument("--nested", action="store_true",
+                   help="also find repos nested inside other repos "
+                        "(default: repo interiors are not searched)")
     p.add_argument("--local-ok", action="store_true",
                    help="don't flag branches with no upstream "
                         "(intentionally local-only repos)")
     p.add_argument("--jobs", type=int, default=8, metavar="N",
-                   help="repos to inspect in parallel (default: 8)")
+                   help=f"repos to inspect in parallel (default: 8, max: {MAX_JOBS})")
     p.add_argument("--no-color", action="store_true",
                    help="disable colour (also honours NO_COLOR)")
     p.add_argument("--json", action="store_true", help="machine-readable JSON output")
@@ -107,6 +110,38 @@ def render_table(statuses: list[RepoStatus], *, total: int | None = None,
     return "\n".join(lines)
 
 
+def color_enabled(*, no_color: bool = False, stream=None,
+                  environ=None, platform: str | None = None) -> bool:
+    """Colour only on a real terminal, honouring NO_COLOR / --no-color.
+
+    On Windows, ANSI codes need virtual-terminal processing enabled
+    (Windows Terminal does it itself; legacy conhost does not).
+    """
+    environ = os.environ if environ is None else environ
+    stream = sys.stdout if stream is None else stream
+    if no_color or "NO_COLOR" in environ:
+        return False
+    if not getattr(stream, "isatty", lambda: False)():
+        return False
+    if (platform or sys.platform) == "win32":
+        return _enable_windows_vt()
+    return True
+
+
+def _enable_windows_vt() -> bool:
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_ulong()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        # ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004
+        return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))
+    except Exception:
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -114,6 +149,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--depth must be >= 0")
     if args.jobs < 1:
         parser.error("--jobs must be >= 1")
+    if args.jobs > MAX_JOBS:
+        parser.error(f"--jobs must be <= {MAX_JOBS}")
 
     roots: list[Path] = []
     for raw in args.roots:
@@ -125,10 +162,14 @@ def main(argv: list[str] | None = None) -> int:
     if not roots:
         return 2
 
+    warnings: list[str] = []
     statuses = sort_statuses(
         scan(roots, max_depth=args.depth, jobs=args.jobs,
-             flag_no_upstream=not args.local_ok),
+             flag_no_upstream=not args.local_ok, nested=args.nested,
+             errors=warnings),
         args.sort)
+    for warning in warnings:  # stderr: never pollutes --json on stdout
+        print(f"git-garden: warning: {warning}", file=sys.stderr)
     shown = [s for s in statuses if s.needs_attention] if args.attention else statuses
 
     if args.json:
@@ -140,8 +181,7 @@ def main(argv: list[str] | None = None) -> int:
             },
         }, indent=2))
     else:
-        color = (not args.no_color and "NO_COLOR" not in os.environ
-                 and sys.stdout.isatty())
+        color = color_enabled(no_color=args.no_color)
         print(render_table(shown, total=len(statuses), color=color,
                            full_paths=args.paths))
     if args.check and any(s.needs_attention for s in statuses):
