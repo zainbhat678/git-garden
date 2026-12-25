@@ -122,6 +122,56 @@ class RepoStatus:
             out.append(f"{self.stash_count} {noun}")
         return out
 
+    def explanations(self) -> list[tuple[str, str]]:
+        """(why it matters, suggested next step) per attention reason.
+
+        Repo health should explain itself, not just flag a row red.
+        Suggestions are advice only -- git-garden never modifies a repo.
+        """
+        out: list[tuple[str, str]] = []
+        if self.error:
+            out.append((f"git could not inspect this repo ({self.error})",
+                        "open it and run `git status` to see the problem"))
+        if self.operation:
+            out.append((f"a {self.operation} was started and never finished",
+                        f"resolve it, then `git {self.operation} --continue` "
+                        f"or `--abort`"))
+        if self.detached:
+            out.append(("HEAD is detached, so new commits belong to no "
+                        "branch and can be lost",
+                        "create a branch here: `git switch -c <name>`"))
+        if self.conflicted_files:
+            out.append((f"{self.conflicted_files} file(s) have merge "
+                        "conflicts",
+                        "edit them, `git add` them, then continue"))
+        if self.dirty_files:
+            out.append((f"{self.dirty_files} tracked file(s) have "
+                        "uncommitted changes",
+                        "commit, stash, or discard them"))
+        if self.untracked_files:
+            out.append((f"{self.untracked_files} untracked entr"
+                        f"{'y is' if self.untracked_files == 1 else 'ies are'}"
+                        " not in git at all",
+                        "`git add` what matters, .gitignore the rest"))
+        if self.ahead:
+            out.append((f"{self.ahead} commit(s) exist only on this machine",
+                        "`git push` before this disk is the only copy"))
+        if self.behind:
+            out.append((f"upstream has {self.behind} commit(s) you don't",
+                        "`git pull` (or rebase) to catch up"))
+        if self.upstream_gone:
+            out.append(("the upstream branch was deleted on the remote",
+                        "push to a new branch, retarget upstream, or "
+                        "delete the local branch"))
+        elif self.no_upstream:
+            out.append(("this branch tracks nothing -- it may never have "
+                        "been pushed",
+                        "`git push -u origin HEAD` to back it up"))
+        if self.stash_count:
+            out.append((f"{self.stash_count} stash(es) are sitting forgotten",
+                        "`git stash list`, then pop or drop each one"))
+        return out
+
     def to_dict(self) -> dict:
         d = asdict(self)
         d.pop("flag_no_upstream", None)
