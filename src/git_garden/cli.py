@@ -5,7 +5,7 @@ import argparse
 import json
 import os
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from . import __version__
 from .core import MAX_JOBS, RepoStatus, human_age, scan
@@ -40,32 +40,75 @@ def build_parser() -> argparse.ArgumentParser:
                    help=f"repos to inspect in parallel (default: 8, max: {MAX_JOBS})")
     p.add_argument("--no-color", action="store_true",
                    help="disable colour (also honours NO_COLOR)")
-    p.add_argument("--json", action="store_true", help="machine-readable JSON output")
+    p.add_argument("--json", action="store_true",
+                   help="machine-readable JSON output (alias for --format json)")
+    p.add_argument("--format", choices=("text", "json", "markdown"),
+                   default=None,
+                   help="output format (default: text; markdown suits CI "
+                        "job summaries and reports)")
+    p.add_argument("--explain", action="store_true",
+                   help="explain why each repo needs attention and the "
+                        "suggested next step (advice only, nothing is changed)")
     p.add_argument("--check", action="store_true",
                    help="exit 1 if any repo needs attention (for scripts/CI)")
     p.add_argument("--version", action="version", version=f"git-garden {__version__}")
     return p
 
 
+def _path_parts(path: str) -> list[str]:
+    """Path components for display, on either OS's path syntax.
+
+    Windows paths (``C:\\work\\api``, UNC ``\\\\srv\\share\\api``) must
+    disambiguate correctly even when the table is rendered/tested on
+    POSIX, and vice versa. The root/drive is kept as a component so
+    ``/work/api`` and ``work/api`` (or ``C:`` vs ``D:``) still differ.
+    """
+    windows = "\\" in path or (len(path) > 1 and path[1] == ":")
+    parts = list((PureWindowsPath if windows else PurePosixPath)(path).parts)
+    cleaned = []
+    for part in parts:
+        part = part.replace("\\", "/").rstrip("/")
+        cleaned.append(part if part else "/")  # POSIX root
+    return cleaned or [path]
+
+
 def _display_names(statuses: list[RepoStatus], full_paths: bool) -> list[str]:
+    """Shortest unique suffix of each path: name, parent/name, ...
+
+    Two repos can share parent *and* name (``a/work/api`` vs
+    ``b/work/api``), so keep prepending ancestors until every label is
+    unique. Comparison is case-insensitive: Windows/macOS filesystems
+    usually are, and ``Api`` next to ``api`` is ambiguous anywhere.
+    """
     if full_paths:
         return [s.path for s in statuses]
-    counts: dict[str, int] = {}
-    for s in statuses:
-        counts[s.name] = counts.get(s.name, 0) + 1
-    names = []
-    for s in statuses:
-        if counts[s.name] > 1:  # disambiguate duplicate repo names
-            parent = Path(s.path).parent.name
-            names.append(f"{parent}/{s.name}" if parent else s.name)
-        else:
-            names.append(s.name)
-    return names
+    parts = [_path_parts(s.path) for s in statuses]
+    depths = [1] * len(statuses)
+
+    def label(i: int) -> str:
+        suffix = parts[i][-depths[i]:]
+        if suffix and suffix[0] == "/":
+            return "/" + "/".join(suffix[1:])
+        return "/".join(suffix)
+
+    while True:
+        labels = [label(i) for i in range(len(statuses))]
+        counts: dict[str, int] = {}
+        for text in labels:
+            counts[text.casefold()] = counts.get(text.casefold(), 0) + 1
+        grew = False
+        for i, text in enumerate(labels):
+            if counts[text.casefold()] > 1 and depths[i] < len(parts[i]):
+                depths[i] += 1
+                grew = True
+        if not grew:  # unique, or identical paths (scan de-dupes those)
+            return labels
 
 
 def sort_statuses(statuses: list[RepoStatus], mode: str) -> list[RepoStatus]:
     if mode == "name":
-        return sorted(statuses, key=lambda s: s.name.casefold())
+        return sorted(statuses,
+                      key=lambda s: (s.name.casefold(), s.path.casefold()))
     if mode == "recent":
         return sorted(statuses,
                       key=lambda s: s.last_commit_unix or 0, reverse=True)
@@ -76,7 +119,8 @@ def sort_statuses(statuses: list[RepoStatus], mode: str) -> list[RepoStatus]:
 
 
 def render_table(statuses: list[RepoStatus], *, total: int | None = None,
-                 color: bool = False, full_paths: bool = False) -> str:
+                 color: bool = False, full_paths: bool = False,
+                 explain: bool = False) -> str:
     total = len(statuses) if total is None else total
     if total == 0:
         return "No Git repositories found."
@@ -107,6 +151,60 @@ def render_table(statuses: list[RepoStatus], *, total: int | None = None,
     verb = "needs" if attention == 1 else "need"
     lines.append("")
     lines.append(f"{total} {noun}, {attention} {verb} attention.")
+    if explain:
+        needy = [(s, n) for s, n in zip(statuses, names)
+                 if s.needs_attention]
+        if needy:
+            lines.append("")
+            lines.append("Why, and what to do next:")
+            for s, name in needy:
+                lines.append(f"  {name} ({s.path})")
+                for why, nxt in s.explanations():
+                    lines.append(f"    - {why} -> {nxt}")
+    return "\n".join(lines)
+
+
+def _md_escape(text: str) -> str:
+    return text.replace("|", "\\|").replace("\n", " ")
+
+
+def render_markdown(statuses: list[RepoStatus], *, total: int | None = None,
+                    full_paths: bool = False, explain: bool = False) -> str:
+    """Markdown report for CI job summaries / PR comments / files."""
+    total = len(statuses) if total is None else total
+    attention = sum(1 for s in statuses if s.needs_attention)
+    lines = ["## 🌱 git-garden", ""]
+    if total == 0:
+        lines.append("No Git repositories found.")
+        return "\n".join(lines)
+    noun = "repo" if total == 1 else "repos"
+    verb = "needs" if attention == 1 else "need"
+    lines.append(f"**{total} {noun}, {attention} {verb} attention.**")
+    if statuses:
+        names = _display_names(statuses, full_paths)
+        lines += ["", "| | Repo | Branch | Last commit | Status |",
+                  "|---|---|---|---|---|"]
+        for s, name in zip(statuses, names):
+            mark = "⚠️" if s.needs_attention else "✅"
+            branch = s.branch or ("(detached)" if s.detached else "-")
+            if s.bare:
+                branch += " (bare)"
+            detail = ", ".join(s.reasons) if s.reasons else "clean"
+            lines.append(
+                f"| {mark} | `{_md_escape(name)}` | {_md_escape(branch)} "
+                f"| {human_age(s.last_commit_unix)} "
+                f"| {_md_escape(detail)} |")
+    if explain:
+        needy = [s for s in statuses if s.needs_attention]
+        if needy:
+            lines += ["", "### Why, and what to do next", ""]
+            names = _display_names(statuses, full_paths)
+            for s, name in zip(statuses, names):
+                if not s.needs_attention:
+                    continue
+                lines.append(f"- **`{_md_escape(name)}`** (`{s.path}`)")
+                for why, nxt in s.explanations():
+                    lines.append(f"  - {why} → {nxt}")
     return "\n".join(lines)
 
 
@@ -151,6 +249,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--jobs must be >= 1")
     if args.jobs > MAX_JOBS:
         parser.error(f"--jobs must be <= {MAX_JOBS}")
+    fmt = args.format or ("json" if args.json else "text")
+    if args.json and args.format not in (None, "json"):
+        parser.error("--json conflicts with --format " + args.format)
 
     roots: list[Path] = []
     for raw in args.roots:
@@ -172,18 +273,22 @@ def main(argv: list[str] | None = None) -> int:
         print(f"git-garden: warning: {warning}", file=sys.stderr)
     shown = [s for s in statuses if s.needs_attention] if args.attention else statuses
 
-    if args.json:
+    if fmt == "json":
         print(json.dumps({
+            "schema_version": 1,
             "repos": [s.to_dict() for s in shown],
             "summary": {
                 "total": len(statuses),
                 "need_attention": sum(1 for s in statuses if s.needs_attention),
             },
         }, indent=2))
+    elif fmt == "markdown":
+        print(render_markdown(shown, total=len(statuses),
+                              full_paths=args.paths, explain=args.explain))
     else:
         color = color_enabled(no_color=args.no_color)
         print(render_table(shown, total=len(statuses), color=color,
-                           full_paths=args.paths))
+                           full_paths=args.paths, explain=args.explain))
     if args.check and any(s.needs_attention for s in statuses):
         return 1
     return 0
