@@ -35,12 +35,16 @@ the last commit was. Bare repos and linked worktrees are recognised too.
 ## Install
 
 Requires Python 3.10+ and `git` on your PATH. Zero dependencies.
+One command to install, one to scan — no config, no account:
 
 ```bash
 pipx install git+https://github.com/zainbhat678/git-garden
-# or, from a clone:
-pip install .
+git-garden ~/code
 ```
+
+No pipx, or the console script isn't on PATH? `python -m git_garden
+~/code` works anywhere the package is installed. From a clone:
+`pip install .`
 
 PyPI release is prepared under the distribution name **`git-garden-cli`**
 (the plain `git-garden` name belongs to an unrelated project); the command
@@ -56,7 +60,9 @@ git-garden --sort recent ~/code # attention (default) | name | recent
 git-garden --paths ~/code       # full paths instead of names
 git-garden --local-ok ~/code    # don't flag never-pushed local-only repos
 git-garden --nested ~/code      # also find repos inside other repos
+git-garden --explain ~/code     # why each repo needs attention + next step
 git-garden --json ~/code        # machine-readable output
+git-garden --format markdown --explain ~/code   # report for CI summaries
 git-garden --check ~/code       # exit 1 if anything needs attention (scripts/CI)
 ```
 
@@ -66,8 +72,10 @@ Example — a pre-holiday check in a shell profile or cron job:
 git-garden --check --attention ~/code || echo "⚠ unpushed work somewhere"
 ```
 
-JSON output is `{"repos": [...], "summary": {"total": N, "need_attention": M}}`,
-each repo carrying `path`, `branch`, counts, `reasons`, and `needs_attention`.
+JSON output is `{"schema_version": 1, "repos": [...], "summary": {...}}`
+— documented in [docs/JSON.md](docs/JSON.md) with a formal
+[JSON Schema](docs/git-garden.schema.json). Automation recipes
+(CI summaries, gates, jq): [docs/AUTOMATION.md](docs/AUTOMATION.md).
 
 ## Safety
 
@@ -81,7 +89,9 @@ each repo carrying `path`, `branch`, counts, `reasons`, and `needs_attention`.
   are not descended into, but a symlink straight to a repo counts.
   Unreadable folders produce a warning on stderr, never a silent skip.
 - Fast enough for big trees: repos are inspected in parallel
-  (`--jobs N`, default 8); 60 repos scan in ~2s.
+  (`--jobs N`, default 8). Verify it yourself:
+  `python benchmarks/bench_scan.py` (60 working repos + 60 bare
+  remotes, correctness asserted, median of 3 runs).
 
 ## Roadmap
 
@@ -96,11 +106,15 @@ Issues and PRs welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ```bash
 pip install -e ".[dev]"
-python -m pytest                 # 45 tests: parser, real repos, remotes
+python -m pytest                 # parser, real repos, remotes, unusual states
 python -m coverage run -m pytest && python -m coverage report
+python -m build && python scripts/verify_dist.py   # wheel+sdist install test
 ```
 
-CI runs the suite on Ubuntu/macOS/Windows × Python 3.10–3.13.
+CI runs the suite on Ubuntu/macOS/Windows × Python 3.10–3.13, plus a
+packaging job that builds the wheel and sdist, `twine check`s them,
+and installs each into a clean venv on every OS to run the real
+entry point.
 
 ## License
 
