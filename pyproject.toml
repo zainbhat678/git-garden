@@ -3,16 +3,18 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "git-garden"
+name = "git-garden-cli"
 dynamic = ["version"]
 description = "Tend every local Git repo at once: dirty, unpushed, behind, stashed, detached."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
 authors = [{ name = "Mohammad Zain Bhat" }]
-keywords = ["git", "cli", "developer-tools", "productivity"]
+keywords = ["git", "cli", "developer-tools", "productivity", "git-status"]
 classifiers = [
+  "Development Status :: 4 - Beta",
   "Environment :: Console",
+  "Intended Audience :: Developers",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.10",
@@ -28,6 +30,9 @@ Homepage = "https://github.com/zainbhat678/git-garden"
 Issues = "https://github.com/zainbhat678/git-garden/issues"
 Changelog = "https://github.com/zainbhat678/git-garden/blob/main/CHANGELOG.md"
 
+[project.optional-dependencies]
+dev = ["pytest", "coverage", "build", "twine", "pillow"]
+
 [project.scripts]
 git-garden = "git_garden.cli:main"
 
@@ -36,3 +41,11 @@ version = { attr = "git_garden.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.coverage.run]
+source = ["src/git_garden"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+fail_under = 85
