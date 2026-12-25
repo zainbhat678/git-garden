@@ -2,6 +2,8 @@
 
 **Tend every local Git repo at once.**
 
+![git-garden demo](https://raw.githubusercontent.com/zainbhat678/git-garden/main/assets/demo.gif)
+
 You have 40 repos on disk. Three have unpushed commits. One is on a detached
 HEAD. Two have stashes you forgot about. `git-garden` finds them all in one
 command — no network, no account, nothing leaves your machine.
@@ -40,6 +42,10 @@ pipx install git+https://github.com/zainbhat678/git-garden
 pip install .
 ```
 
+PyPI release is prepared under the distribution name **`git-garden-cli`**
+(the plain `git-garden` name belongs to an unrelated project); the command
+is `git-garden` either way. See [docs/PUBLISHING.md](docs/PUBLISHING.md).
+
 ## Usage
 
 ```bash
@@ -49,6 +55,7 @@ git-garden --depth 2 ~/code     # shallower search (0 = the folders themselves)
 git-garden --sort recent ~/code # attention (default) | name | recent
 git-garden --paths ~/code       # full paths instead of names
 git-garden --local-ok ~/code    # don't flag never-pushed local-only repos
+git-garden --nested ~/code      # also find repos inside other repos
 git-garden --json ~/code        # machine-readable output
 git-garden --check ~/code       # exit 1 if anything needs attention (scripts/CI)
 ```
@@ -69,8 +76,10 @@ each repo carrying `path`, `branch`, counts, `reasons`, and `needs_attention`.
   counted from the reflog file. Nothing is written, ever.
 - **No network calls.** Ahead/behind uses your existing upstream tracking
   info, so run `git fetch` yourself if you want it fresher.
-- Skips `node_modules`, virtualenvs, build output, and repo interiors
-  (submodules excluded). Symlinked folders are not followed.
+- Skips `node_modules`, virtualenvs, and build output. Repo interiors are
+  not searched (submodules excluded) unless `--nested`. Symlinked folders
+  are not descended into, but a symlink straight to a repo counts.
+  Unreadable folders produce a warning on stderr, never a silent skip.
 - Fast enough for big trees: repos are inspected in parallel
   (`--jobs N`, default 8); 60 repos scan in ~2s.
 
@@ -84,7 +93,14 @@ each repo carrying `path`, `branch`, counts, `reasons`, and `needs_attention`.
 ## Contributing
 
 Issues and PRs welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
-Run tests with `python -m pytest`.
+
+```bash
+pip install -e ".[dev]"
+python -m pytest                 # 45 tests: parser, real repos, remotes
+python -m coverage run -m pytest && python -m coverage report
+```
+
+CI runs the suite on Ubuntu/macOS/Windows × Python 3.10–3.13.
 
 ## License
 
