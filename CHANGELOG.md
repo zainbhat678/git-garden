@@ -13,6 +13,20 @@
 - Distribution renamed to `git-garden-cli` for PyPI (name collision);
   command stays `git-garden`. Trusted-publishing workflow added.
 - Terminal demo GIF generated from a real scan (`assets/make_demo.py`).
+- Interrupted operations detected (`merge`/`rebase`/`cherry-pick`/
+  `revert`/`bisect` in progress) instead of a bare "detached HEAD".
+- Duplicate repo names disambiguate past one parent (`a/work/api` vs
+  `b/work/api`), case-insensitively, Windows/UNC paths included.
+- `--explain`: why each repo needs attention + suggested next step.
+- `--format markdown` reports for CI summaries; `--format json` alias;
+  JSON gains `schema_version: 1`, documented in `docs/JSON.md` with a
+  formal JSON Schema; automation recipes in `docs/AUTOMATION.md`.
+- `python -m git_garden` entry point (zero-friction when the console
+  script is not on PATH).
+- CI packaging job: build wheel+sdist, `twine check`, install each
+  into a clean venv on Ubuntu/macOS/Windows and run it
+  (`scripts/verify_dist.py`). Large-scale benchmark with correctness
+  assertions: `benchmarks/bench_scan.py`.
 
 ## 0.1.0 — unreleased
 
