@@ -3,7 +3,10 @@
 Read-only guarantee: every git invocation runs with
 ``--no-optional-locks`` and ``GIT_OPTIONAL_LOCKS=0`` so git never
 refreshes/writes the index, and ``GIT_TERMINAL_PROMPT=0`` so it can
-never block waiting for credentials. No network commands are run.
+never block waiting for credentials. Repo-controlled config that could
+execute a command (fsmonitor, alternate-refs command, signature
+verification) or write caches (untracked cache) is overridden off, and
+the pager is disabled. No network commands are run.
 """
 from __future__ import annotations
 
@@ -66,6 +69,11 @@ class RepoStatus:
     # Set by scan(): when False, a branch with no upstream is not flagged
     # (for intentionally local-only repos). Not part of the JSON schema.
     flag_no_upstream: bool = True
+    # Set by scan(): when False, ahead/behind counts are still reported
+    # but do not flag attention (stale tracking refs, offline work).
+    flag_ahead_behind: bool = True
+    # Filled by the CLI for JSON: disambiguated label / full path.
+    display_name: str | None = None
 
     @property
     def no_upstream(self) -> bool:
@@ -86,8 +94,7 @@ class RepoStatus:
             or self.conflicted_files
             or self.dirty_files
             or self.untracked_files
-            or self.ahead
-            or self.behind
+            or (self.flag_ahead_behind and (self.ahead or self.behind))
             or self.upstream_gone
             or self.no_upstream
             or self.stash_count
@@ -109,9 +116,9 @@ class RepoStatus:
             out.append(f"{self.dirty_files} modified")
         if self.untracked_files:
             out.append(f"{self.untracked_files} untracked")
-        if self.ahead:
+        if self.flag_ahead_behind and self.ahead:
             out.append(f"{self.ahead} unpushed")
-        if self.behind:
+        if self.flag_ahead_behind and self.behind:
             out.append(f"{self.behind} behind upstream")
         if self.upstream_gone:
             out.append("upstream gone")
@@ -132,7 +139,11 @@ class RepoStatus:
         if self.error:
             out.append((f"git could not inspect this repo ({self.error})",
                         "open it and run `git status` to see the problem"))
-        if self.operation:
+        if self.operation == "bisect":
+            out.append(("a bisect session was started and never finished",
+                        "mark commits `git bisect good`/`bad`, or end it "
+                        "with `git bisect reset`"))
+        elif self.operation:
             out.append((f"a {self.operation} was started and never finished",
                         f"resolve it, then `git {self.operation} --continue` "
                         f"or `--abort`"))
@@ -153,10 +164,10 @@ class RepoStatus:
                         f"{'y is' if self.untracked_files == 1 else 'ies are'}"
                         " not in git at all",
                         "`git add` what matters, .gitignore the rest"))
-        if self.ahead:
+        if self.flag_ahead_behind and self.ahead:
             out.append((f"{self.ahead} commit(s) exist only on this machine",
                         "`git push` before this disk is the only copy"))
-        if self.behind:
+        if self.flag_ahead_behind and self.behind:
             out.append((f"upstream has {self.behind} commit(s) you don't",
                         "`git pull` (or rebase) to catch up"))
         if self.upstream_gone:
@@ -172,15 +183,31 @@ class RepoStatus:
                         "`git stash list`, then pop or drop each one"))
         return out
 
-    def to_dict(self) -> dict:
+    def to_dict(self, *, explain: bool = False) -> dict:
         d = asdict(self)
         d.pop("flag_no_upstream", None)
+        d.pop("flag_ahead_behind", None)
+        if d["display_name"] is None:
+            d["display_name"] = self.name
         d["needs_attention"] = self.needs_attention
         d["reasons"] = self.reasons
+        d["explanations"] = (
+            [{"why": why, "next_step": nxt}
+             for why, nxt in self.explanations()] if explain else [])
         return d
 
 
 _HEAD_RE = re.compile(r"^(ref: refs/\S+|[0-9a-f]{40,64})$")
+
+# Files inside .git are repo-controlled; never slurp them unbounded.
+_MAX_SMALL_FILE = 4096
+_MAX_PACKED_REFS_SCAN = 16 * 1024 * 1024
+
+
+def _read_bounded(path: Path, limit: int = _MAX_SMALL_FILE) -> str:
+    """Read at most ``limit`` bytes of a small .git file as text."""
+    with path.open("rb") as fh:
+        return fh.read(limit).decode("utf-8", errors="replace")
 
 
 def _is_bare_repo(path: Path) -> bool:
@@ -192,7 +219,10 @@ def _is_bare_repo(path: Path) -> bool:
     if not ((path / "objects").is_dir() and (path / "refs").is_dir()):
         return False
     try:
-        head = (path / "HEAD").read_text(errors="replace").strip()
+        head = _read_bounded(path / "HEAD").strip()
+        # A HEAD longer than the bound is not a HEAD we trust.
+        if len(head) >= _MAX_SMALL_FILE:
+            return False
     except OSError:
         return False
     return bool(_HEAD_RE.match(head))
@@ -270,7 +300,16 @@ def find_repos(roots: list[Path], max_depth: int = 4, *,
 
 def _git(repo: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess:
     return subprocess.run(
-        ["git", "--no-optional-locks", "-C", str(repo), *args],
+        ["git", "--no-pager", "--no-optional-locks",
+         # Repo config must not execute commands or write caches while
+         # we inspect: fsmonitor hooks, alternate-refs commands and
+         # signature checkers are code execution; the untracked cache
+         # writes the index.
+         "-c", "core.fsmonitor=false",
+         "-c", "core.untrackedCache=false",
+         "-c", "core.alternateRefsCommand=",
+         "-c", "log.showSignature=false",
+         "-C", str(repo), *args],
         capture_output=True, text=True, encoding="utf-8",
         errors="replace", timeout=timeout, env=_git_env(),
     )
@@ -289,10 +328,12 @@ def parse_status_porcelain(text: str, status: RepoStatus) -> RepoStatus:
     for line in text.splitlines():
         if line.startswith("## "):
             header = line[3:].strip()
-            if header.startswith("HEAD"):
+            if header == "HEAD (no branch)":
                 status.detached = True
                 status.branch = None
                 continue
+            # A branch literally named HEAD (or HEAD-foo) is a branch:
+            # "## HEAD", "## HEAD...origin/HEAD [ahead 1]".
             if header.startswith("No commits yet on "):
                 status.branch = header.removeprefix("No commits yet on ").strip()
                 continue
@@ -322,17 +363,32 @@ def parse_status_porcelain(text: str, status: RepoStatus) -> RepoStatus:
     return status
 
 
-def inspect_repo(repo: Path, *, flag_no_upstream: bool = True) -> RepoStatus:
+def inspect_repo(repo: Path, *, flag_no_upstream: bool = True,
+                 flag_ahead_behind: bool = True) -> RepoStatus:
     status = RepoStatus(path=str(repo), name=repo.name,
-                        flag_no_upstream=flag_no_upstream)
+                        flag_no_upstream=flag_no_upstream,
+                        flag_ahead_behind=flag_ahead_behind)
     try:
         # Bare layout is recognisable from disk; no git call needed.
         status.bare = not (repo / ".git").exists() and _is_bare_repo(repo)
 
         if status.bare:
             head = _git(repo, "symbolic-ref", "--short", "-q", "HEAD")
-            status.branch = head.stdout.strip() or None
-            status.detached = status.branch is None
+            if head.returncode == 0 and head.stdout.strip():
+                status.branch = head.stdout.strip()
+            else:
+                # Detached bare HEAD is a raw sha; anything else is a
+                # broken HEAD and must surface, not read as "detached".
+                try:
+                    raw = _read_bounded(repo / "HEAD").strip()
+                except OSError:
+                    raw = ""
+                if re.fullmatch(r"[0-9a-f]{40,64}", raw):
+                    status.detached = True
+                else:
+                    status.error = (_first_line(head.stderr)
+                                    or "invalid HEAD in bare repo")
+                    return status
             status.has_upstream = True  # bare repos are the upstream
         else:
             # Explicit untracked mode: a user config of
@@ -349,6 +405,16 @@ def inspect_repo(repo: Path, *, flag_no_upstream: bool = True) -> RepoStatus:
 
         log_args = ("log", "-1", "--all", "--format=%ct%x00%s") if status.bare else ("log", "-1", "--format=%ct%x00%s")
         log = _git(repo, *log_args)
+        if log.returncode != 0:
+            # Empty working tree: status already succeeded and HEAD is
+            # unborn, so log failing is expected. Any other failure
+            # (corrupt/missing objects, bad bare refs) is an error row,
+            # never a silently clean repo.
+            empty = (not status.bare and status.branch is not None
+                     and _is_unborn_head(repo))
+            if not empty:
+                status.error = _first_line(log.stderr) or "git log failed"
+                return status
         if log.returncode == 0 and log.stdout.strip():
             ts, _, subject = log.stdout.strip().partition("\x00")
             try:
@@ -365,12 +431,19 @@ def inspect_repo(repo: Path, *, flag_no_upstream: bool = True) -> RepoStatus:
     return status
 
 
+def _is_unborn_head(repo: Path) -> bool:
+    """True when HEAD points at a branch with no commits yet."""
+    proc = _git(repo, "rev-parse", "--verify", "-q", "HEAD^{commit}")
+    return proc.returncode != 0 and _git(
+        repo, "symbolic-ref", "-q", "HEAD").returncode == 0
+
+
 def _git_dir(repo: Path) -> Path:
     """Per-worktree git dir, resolving the .git file of linked worktrees."""
     git_dir = repo / ".git"
     if git_dir.is_file():
         try:
-            text = git_dir.read_text(errors="replace").strip()
+            text = _read_bounded(git_dir).strip()
         except OSError:
             return git_dir
         if not text.startswith("gitdir:"):
@@ -386,7 +459,7 @@ def _common_git_dir(repo: Path) -> Path:
     commondir = git_dir / "commondir"
     if commondir.is_file():
         try:
-            common = Path(commondir.read_text(errors="replace").strip())
+            common = Path(_read_bounded(commondir).strip())
         except OSError:
             common = Path(".")
         git_dir = common if common.is_absolute() else (git_dir / common).resolve()
@@ -411,30 +484,50 @@ def _operation_in_progress(repo: Path) -> str | None:
     return None
 
 
-def _stash_count(repo: Path) -> int:
-    """Count stash entries, reflog file first (avoids a git call).
+def _stash_ref_exists(git_dir: Path) -> bool:
+    if (git_dir / "refs" / "stash").is_file():
+        return True
+    packed = git_dir / "packed-refs"
+    try:
+        scanned = 0
+        tail = ""
+        with packed.open("rb") as fh:
+            while scanned < _MAX_PACKED_REFS_SCAN:
+                chunk = fh.read(65536)
+                if not chunk:
+                    break
+                scanned += len(chunk)
+                text = tail + chunk.decode("utf-8", errors="replace")
+                if " refs/stash" in text:
+                    return True
+                tail = text[-32:]
+    except OSError:
+        return False
+    return False
 
-    If reflogs are disabled/expired the file can be missing while
-    refs/stash still exists; then fall back to `git stash list`.
+
+def _stash_count(repo: Path) -> int:
+    """Count stash entries; the ref is authoritative, not the reflog.
+
+    A leftover reflog with no refs/stash (stash cleared/expired) is a
+    phantom -- it must not flag a repo forever. When the ref exists,
+    count reflog lines by streaming (bounded memory); if reflogs are
+    disabled/expired, fall back to `git stash list`.
     """
     git_dir = _common_git_dir(repo)
+    if not _stash_ref_exists(git_dir):
+        return 0
     reflog = git_dir / "logs" / "refs" / "stash"
     try:
-        count = sum(1 for l in reflog.read_text(errors="replace").splitlines()
-                    if l.strip())
+        count = 0
+        with reflog.open("rb") as fh:
+            for line in fh:
+                if line.strip():
+                    count += 1
         if count:
             return count
     except OSError:
         pass
-    ref_exists = (git_dir / "refs" / "stash").is_file()
-    if not ref_exists:
-        try:
-            ref_exists = "refs/stash" in (
-                git_dir / "packed-refs").read_text(errors="replace")
-        except OSError:
-            ref_exists = False
-    if not ref_exists:
-        return 0
     try:
         proc = _git(repo, "stash", "list")
     except (OSError, subprocess.TimeoutExpired):
@@ -454,6 +547,7 @@ MAX_JOBS = 64
 
 def scan(roots: list[Path], max_depth: int = 4, *,
          jobs: int = 8, flag_no_upstream: bool = True,
+         flag_ahead_behind: bool = True,
          nested: bool = False,
          errors: list[str] | None = None) -> list[RepoStatus]:
     """Inspect every repo under roots, in parallel, order preserved.
@@ -469,11 +563,13 @@ def scan(roots: list[Path], max_depth: int = 4, *,
 
     def safe(path: Path) -> RepoStatus:
         try:
-            return inspect_repo(path, flag_no_upstream=flag_no_upstream)
+            return inspect_repo(path, flag_no_upstream=flag_no_upstream,
+                                flag_ahead_behind=flag_ahead_behind)
         except Exception as exc:  # last-resort isolation per repo
             return RepoStatus(path=str(path), name=path.name,
                               error=f"{type(exc).__name__}: {exc}"[:120],
-                              flag_no_upstream=flag_no_upstream)
+                              flag_no_upstream=flag_no_upstream,
+                              flag_ahead_behind=flag_ahead_behind)
 
     workers = max(1, min(jobs, MAX_JOBS, len(repos)))
     if workers == 1:

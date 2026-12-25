@@ -11,8 +11,10 @@ next to this file; validate against it if you build on the output.
   may appear, so ignore unknown keys rather than failing on them
   (the shipped schema is strict for the fields of this release).
 - A breaking change bumps `schema_version`.
-- Warnings (unreadable folders, bad roots) go to **stderr**, never
-  into the JSON on stdout, so stdout always parses.
+- Warnings (unreadable folders) go to stderr **and** the top-level
+  `warnings` array, so JSON consumers need not scrape stderr.
+- `--explain` populates each repo's `explanations`; `--paths` makes
+  `display_name` the full path (otherwise the disambiguated label).
 - With `--attention`, `repos` contains only repos needing attention,
   but `summary` still counts everything scanned.
 - Exit codes are unchanged by `--json`: `0` ok, `1` with `--check`
@@ -43,9 +45,12 @@ next to this file; validate against it if you build on the output.
       "last_commit_subject": "fix auth timeout",
       "error": null,
       "needs_attention": true,
-      "reasons": ["1 modified", "1 untracked", "1 unpushed"]
+      "reasons": ["1 modified", "1 untracked", "1 unpushed"],
+      "display_name": "api-server",
+      "explanations": []
     }
   ],
+  "warnings": [],
   "summary": { "total": 1, "need_attention": 1 }
 }
 ```
@@ -56,6 +61,7 @@ next to this file; validate against it if you build on the output.
 |---|---|---|
 | `schema_version` | integer | Output schema version (currently `1`). |
 | `repos` | array | One object per repo shown (see `--attention` above), in the `--sort` order. |
+| `warnings` | array of string | Non-fatal scan warnings (e.g. unreadable folders). Also printed to stderr. |
 | `summary.total` | integer | Repos found in the scan. |
 | `summary.need_attention` | integer | Of those, how many have `needs_attention: true`. |
 
@@ -81,4 +87,6 @@ next to this file; validate against it if you build on the output.
 | `last_commit_subject` | string \| null | Subject line of that commit, truncated to 80 chars; `null` as above. May contain any Unicode; invalid bytes are replaced, never fatal. |
 | `error` | string \| null | Why inspection failed (corrupt repo, git missing/timed out), first line only, max 120 chars. Other fields are then best-effort defaults. |
 | `needs_attention` | boolean | True if any of: error, operation, detached, conflicted/dirty/untracked files, ahead/behind, upstream gone, never-pushed branch (unless `--local-ok`), or a stash. This is the `--check`/`--attention` predicate. |
+| `display_name` | string | Label for display: disambiguated name, or full path with `--paths`. |
+| `explanations` | array of object | `{why, next_step}` per attention reason; populated only with `--explain`, else `[]`. |
 | `reasons` | array of string | Human-readable causes, e.g. `"2 unpushed"`, `"rebase in progress"`. Wording is **not** a stable API — branch on the numeric/boolean fields, display `reasons` to humans. Empty when clean. |

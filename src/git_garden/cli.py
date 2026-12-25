@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import sys
+import unicodedata
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from . import __version__
@@ -36,6 +37,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--local-ok", action="store_true",
                    help="don't flag branches with no upstream "
                         "(intentionally local-only repos)")
+    p.add_argument("--ignore-ahead-behind", action="store_true",
+                   help="report ahead/behind counts but don't flag them "
+                        "(tracking refs may be stale; no fetch is done)")
     p.add_argument("--jobs", type=int, default=8, metavar="N",
                    help=f"repos to inspect in parallel (default: 8, max: {MAX_JOBS})")
     p.add_argument("--no-color", action="store_true",
@@ -118,6 +122,17 @@ def sort_statuses(statuses: list[RepoStatus], mode: str) -> list[RepoStatus]:
                                  -(s.last_commit_unix or 0)))
 
 
+def _display_width(text: str) -> int:
+    """Terminal cell width: CJK/wide chars count 2, combining marks 0."""
+    return sum(0 if unicodedata.combining(ch)
+               else 2 if unicodedata.east_asian_width(ch) in "WF"
+               else 1 for ch in text)
+
+
+def _pad(text: str, width: int) -> str:
+    return text + " " * max(0, width - _display_width(text))
+
+
 def render_table(statuses: list[RepoStatus], *, total: int | None = None,
                  color: bool = False, full_paths: bool = False,
                  explain: bool = False) -> str:
@@ -136,11 +151,12 @@ def render_table(statuses: list[RepoStatus], *, total: int | None = None,
             branch += " (bare)"
         detail = ", ".join(s.reasons) if s.reasons else "clean"
         rows.append((mark, name, branch, human_age(s.last_commit_unix), detail))
-    widths = [max(2, max(len(r[i]) for r in rows)) if i == 0 else max(len(r[i]) for r in rows) for i in range(4)]
+    widths = [max(2, max(_display_width(r[i]) for r in rows)) if i == 0
+              else max(_display_width(r[i]) for r in rows) for i in range(4)]
     lines = []
     for mark, name, branch, age, detail in rows:
-        cells = [f"{mark:<{widths[0]}}", f"{name:<{widths[1]}}",
-                 f"{branch:<{widths[2]}}", f"{age:<{widths[3]}}", detail]
+        cells = [_pad(mark, widths[0]), _pad(name, widths[1]),
+                 _pad(branch, widths[2]), _pad(age, widths[3]), detail]
         if color:
             cells[0] = (_YELLOW if mark == "!" else _GREEN) + cells[0] + _RESET
             cells[1] = _BOLD + cells[1] + _RESET
@@ -240,7 +256,22 @@ def _enable_windows_vt() -> bool:
         return False
 
 
+def _ensure_utf8_stdio() -> None:
+    """Windows consoles often default to a legacy codepage (cp1252)
+    that cannot encode emoji/Unicode branch or path names; printing
+    would crash. Reconfigure to UTF-8 with replacement where possible.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (ValueError, OSError):
+                pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _ensure_utf8_stdio()
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.depth < 0:
@@ -266,7 +297,9 @@ def main(argv: list[str] | None = None) -> int:
     warnings: list[str] = []
     statuses = sort_statuses(
         scan(roots, max_depth=args.depth, jobs=args.jobs,
-             flag_no_upstream=not args.local_ok, nested=args.nested,
+             flag_no_upstream=not args.local_ok,
+             flag_ahead_behind=not args.ignore_ahead_behind,
+             nested=args.nested,
              errors=warnings),
         args.sort)
     for warning in warnings:  # stderr: never pollutes --json on stdout
@@ -274,14 +307,20 @@ def main(argv: list[str] | None = None) -> int:
     shown = [s for s in statuses if s.needs_attention] if args.attention else statuses
 
     if fmt == "json":
+        # --paths / --explain / warnings apply to JSON too, not just
+        # text: display_name is the full path with --paths, else the
+        # disambiguated label; explanations populate with --explain.
+        for s, name in zip(shown, _display_names(shown, args.paths)):
+            s.display_name = name
         print(json.dumps({
             "schema_version": 1,
-            "repos": [s.to_dict() for s in shown],
+            "repos": [s.to_dict(explain=args.explain) for s in shown],
+            "warnings": warnings,
             "summary": {
                 "total": len(statuses),
                 "need_attention": sum(1 for s in statuses if s.needs_attention),
             },
-        }, indent=2))
+        }, indent=2, ensure_ascii=False))
     elif fmt == "markdown":
         print(render_markdown(shown, total=len(statuses),
                               full_paths=args.paths, explain=args.explain))

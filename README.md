@@ -60,6 +60,7 @@ git-garden --sort recent ~/code # attention (default) | name | recent
 git-garden --paths ~/code       # full paths instead of names
 git-garden --local-ok ~/code    # don't flag never-pushed local-only repos
 git-garden --nested ~/code      # also find repos inside other repos
+git-garden --ignore-ahead-behind ~/code  # counts shown, not flagged
 git-garden --explain ~/code     # why each repo needs attention + next step
 git-garden --json ~/code        # machine-readable output
 git-garden --format markdown --explain ~/code   # report for CI summaries

@@ -2,6 +2,17 @@
 
 ## 0.2.0 — unreleased
 
+- Helium review fixes: repo config can no longer execute commands
+  during inspection (fsmonitor/alternate-refs/signature checks off,
+  pager off, untracked cache off); Windows Unicode output (UTF-8
+  stdio, wide-char table alignment); branches named `HEAD`/`HEAD-*`
+  no longer read as detached; phantom stash reflogs without a stash
+  ref no longer flag; corrupt bare repos surface as errors; bisect
+  advice uses valid commands; `.git` file reads are bounded/streamed;
+  `--ignore-ahead-behind` reports counts without flagging them;
+  `--explain`/`--paths`/warnings now apply to JSON output
+  (`explanations`, `display_name`, top-level `warnings`).
+
 - `--nested`: also find repos inside other repos.
 - Hardening from external review: inherited `GIT_*` env vars can no longer
   hijack inspection; untracked files are shown even if user config hides
