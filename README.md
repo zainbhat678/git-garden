@@ -1,0 +1,91 @@
+# git-garden 🌱
+
+**Tend every local Git repo at once.**
+
+You have 40 repos on disk. Three have unpushed commits. One is on a detached
+HEAD. Two have stashes you forgot about. `git-garden` finds them all in one
+command — no network, no account, nothing leaves your machine.
+
+```console
+$ git-garden ~/code
+!   api-server   main        3d ago   1 modified, 1 untracked, 1 unpushed
+!   experiments  (detached)  1w ago   detached HEAD
+!   old-blog     main        8mo ago  no upstream (never pushed?), 1 stash
+ok  notes        main        5h ago   clean
+
+4 repos, 3 need attention.
+```
+
+## Why
+
+`git status` answers for one repo. The question you actually have before
+switching laptops, cleaning disk, or going on holiday is: **"is anything
+uncommitted, unpushed, or forgotten anywhere on this machine?"**
+
+git-garden answers that. It only reads — it never modifies, commits, pushes,
+or deletes anything.
+
+Per repo it reports: branch (or detached HEAD), modified / untracked /
+conflicted file counts, commits ahead/behind upstream, upstream deleted on
+the remote, branches that were never pushed, stash count, and how long ago
+the last commit was. Bare repos and linked worktrees are recognised too.
+
+## Install
+
+Requires Python 3.10+ and `git` on your PATH. Zero dependencies.
+
+```bash
+pipx install git+https://github.com/zainbhat678/git-garden
+# or, from a clone:
+pip install .
+```
+
+## Usage
+
+```bash
+git-garden ~/code ~/work        # scan folders (searches 4 levels deep)
+git-garden --attention ~/code   # only repos that need you
+git-garden --depth 2 ~/code     # shallower search (0 = the folders themselves)
+git-garden --sort recent ~/code # attention (default) | name | recent
+git-garden --paths ~/code       # full paths instead of names
+git-garden --local-ok ~/code    # don't flag never-pushed local-only repos
+git-garden --json ~/code        # machine-readable output
+git-garden --check ~/code       # exit 1 if anything needs attention (scripts/CI)
+```
+
+Example — a pre-holiday check in a shell profile or cron job:
+
+```bash
+git-garden --check --attention ~/code || echo "⚠ unpushed work somewhere"
+```
+
+JSON output is `{"repos": [...], "summary": {"total": N, "need_attention": M}}`,
+each repo carrying `path`, `branch`, counts, `reasons`, and `needs_attention`.
+
+## Safety
+
+- **Truly read-only:** runs `git status` and `git log -1` with
+  `--no-optional-locks`, so git doesn't even refresh the index. Stashes are
+  counted from the reflog file. Nothing is written, ever.
+- **No network calls.** Ahead/behind uses your existing upstream tracking
+  info, so run `git fetch` yourself if you want it fresher.
+- Skips `node_modules`, virtualenvs, build output, and repo interiors
+  (submodules excluded). Symlinked folders are not followed.
+- Fast enough for big trees: repos are inspected in parallel
+  (`--jobs N`, default 8); 60 repos scan in ~2s.
+
+## Roadmap
+
+- [ ] `--fetch` opt-in refresh of upstream info
+- [ ] Stale-branch report (merged branches safe to delete)
+- [ ] Interactive mode: open the needy repo in your editor
+- [ ] Homebrew / Scoop packages
+
+## Contributing
+
+Issues and PRs welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
+Run tests with `python -m pytest`.
+
+## License
+
+MIT
